@@ -1,0 +1,10 @@
+{
+ "track_max": 139.43,
+ "near_max": 100,
+ "yaw_max": 127.206,
+ "yaw_sat": 0.283,
+ "decode": 121.658,
+ "tlc_gain": 0.636,
+ "smooth": 0.684,
+ "predict": 1.728
+}

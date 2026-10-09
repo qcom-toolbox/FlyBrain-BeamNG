@@ -1,0 +1,15 @@
+__pycache__/
+# game copies / launcher (not ours to redistribute)
+fly_userfolder/
+fly_launcher/
+# large connectome data: download with the commands in README (FlyWire / Shiu et al. 2024)
+data/Completeness_783.csv
+data/Connectivity_783.parquet
+data/annotations.tsv
+data/model.py
+data/roads_*.json
+# logs, scratch and backups
+data/*.log
+data/*_backup.pt
+data/view_test.png
+probe.py
