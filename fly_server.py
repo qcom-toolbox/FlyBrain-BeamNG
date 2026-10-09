@@ -21,6 +21,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(HERE, "data", "fly_server.log")
+STALL_S = 300            # restart the fly if it prints nothing for this long
 
 
 def log(msg):
@@ -71,8 +72,19 @@ def main():
                 cmd.append("--no-viz")
             t0 = time.time()
             log("starting the fly's game and joining the server...")
-            with open(os.path.join(HERE, "data", "fly_drive.log"), "a", encoding="utf-8") as out:
-                code = subprocess.call(cmd, cwd=HERE, stdout=out, stderr=subprocess.STDOUT)
+            drive_log = os.path.join(HERE, "data", "fly_drive.log")
+            with open(drive_log, "a", encoding="utf-8") as out:
+                proc = subprocess.Popen(cmd, cwd=HERE, stdout=out, stderr=subprocess.STDOUT)
+                # watchdog: the driver prints all the time while it drives; if its log goes quiet
+                # for STALL_S seconds it is frozen (e.g. a dead game connection) -> kill and restart
+                while proc.poll() is None:
+                    time.sleep(15)
+                    quiet = time.time() - os.path.getmtime(drive_log)
+                    if quiet > STALL_S:
+                        log(f"the fly froze (no output for {quiet / 60:.0f} min) - restarting it")
+                        proc.kill()
+                        break
+                code = proc.wait()
             ran = time.time() - t0
             log(f"fly session ended after {ran / 60:.1f} min (exit code {code}); restarting")
             kill_fly_game()

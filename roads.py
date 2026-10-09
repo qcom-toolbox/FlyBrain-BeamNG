@@ -18,7 +18,7 @@ local out = {}
 for id, n in pairs(m.nodes) do
   local L = {}
   for o, l in pairs(n.links) do
-    L[o] = {l.oneWay and 1 or 0, l.speedLimit or 0, l.drivability or 1, l.inNode or ''}
+    L[o] = {l.oneWay and 1 or 0, l.speedLimit or 0, l.drivability or 1, l.inNode or '', l.type or ''}
   end
   out[id] = {n.pos.x, n.pos.y, n.pos.z, n.radius, L}
 end
@@ -55,10 +55,13 @@ class RoadNet:
         self.rad = np.array([max(v[3], 1.5) for v in raw.values()])
         self.z = np.array([v[2] for v in raw.values()])
         self.links: list[dict[int, tuple]] = [dict() for _ in self.ids]
+        self.avoid: dict[tuple[int, int], float] = {}
         edges = []
         for k, v in raw.items():
             a = self.idx[k]
-            for o, (one_way, lim, drv, in_node) in (v[4] or {}).items():
+            for o, link in (v[4] or {}).items():
+                one_way, lim, drv, in_node = link[:4]
+                rtype = link[4] if len(link) > 4 else ""
                 if o not in self.idx:
                     continue
                 b = self.idx[o]
@@ -71,11 +74,19 @@ class RoadNet:
                 # navgraph lists each link under only one of its nodes: store both ways
                 self.links[a][b] = (fwd, lim or 0.0)
                 self.links[b][a] = (fwd, lim or 0.0)
+                # how much the fly should avoid this road: private (rally stages, driveways, closed
+                # areas) and low-drivability (dirt) roads are only used when nothing better exists
+                avoid = (1.0 if rtype == "private" else 0.0) + (1.0 - float(drv if drv is not None else 1.0))
+                self.avoid[(a, b)] = self.avoid[(b, a)] = avoid
                 edges.append((min(a, b), max(a, b)))
         edges = sorted(set(edges))
         self.edges = np.array(edges)
         mid = (self.pos[self.edges[:, 0]] + self.pos[self.edges[:, 1]]) / 2
         self.tree = cKDTree(mid)
+        # committed route: the fly plans the road ahead and sticks to it through junctions
+        # (instead of latching onto whichever road segment happens to be nearest)
+        self.route: list[int] = []
+        self.ri = 0              # the car is on segment route[ri] -> route[ri + 1]
         print(f"[roads] navgraph: {len(self.ids)} nodes, {len(self.edges)} edges")
 
     # ------------------------------------------------------------------
@@ -93,7 +104,8 @@ class RoadNet:
         d = np.linalg.norm(p - proj, axis=1)
         # subtract road width so wide roads win when we are on them
         r = self.rad[e[:, 0]] * (1 - t) + self.rad[e[:, 1]] * t
-        j = int(np.argmin(d - r))
+        pen = np.array([self.avoid.get((int(x), int(y)), 0.0) for x, y in e]) * 8.0
+        j = int(np.argmin(d - r + pen))
         return int(e[j, 0]), int(e[j, 1]), float(t[j]), proj[j], float(r[j])
 
     def road_pose(self, pos, heading):
@@ -119,6 +131,82 @@ class RoadNet:
         quat = (0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2))
         return (float(xy[0]), float(xy[1]), float(z)), quat
 
+    def clear_road_pose(self, pos, heading, cars, min_gap=10.0):
+        """Like road_pose, but moves further along the road (up to ~150 m) until no other car is
+        within `min_gap` metres."""
+        p = np.asarray(pos[:2], dtype=float)
+        h = np.asarray(heading[:2], dtype=float); h /= (np.linalg.norm(h) + 1e-9)
+        a, b, t, proj, half_w = self._nearest_edge(p)
+        seg = self.pos[b] - self.pos[a]; seg /= (np.linalg.norm(seg) + 1e-9)
+        if seg @ h < 0:
+            a, b, seg = b, a, -seg
+        cars = [np.asarray(c[:2], dtype=float) for c in cars]
+        best = None
+        for k in range(0, 160, 15):
+            c, d = self._point_ahead(a, b, proj, seg, float(k))
+            pose = self.road_pose((c[0], c[1], 0.0), (d[0], d[1], 0.0))
+            gap = min((float(np.linalg.norm(np.asarray(pose[0][:2]) - q)) for q in cars), default=99.0)
+            if gap >= min_gap:
+                return pose
+            if best is None or gap > best[0]:
+                best = (gap, pose)
+        return best[1]
+
+    def _follow(self, prev, cur, heading):
+        """Next node after prev -> cur: the committed route if we are on it, else straightest."""
+        r = self.route
+        for k in range(len(r) - 2):
+            if r[k] == prev and r[k + 1] == cur:
+                return r[k + 2]
+        return self._next_node(prev, cur, heading)
+
+    def _route_len_ahead(self):
+        r = self.route
+        return sum(float(np.linalg.norm(self.pos[r[k + 1]] - self.pos[r[k]])) for k in range(self.ri, len(r) - 1))
+
+    def _extend_route(self, ahead=250.0):
+        r = self.route
+        while self._route_len_ahead() < ahead and len(r) >= 2:
+            d = self.pos[r[-1]] - self.pos[r[-2]]
+            nn = self._next_node(r[-2], r[-1], d / (np.linalg.norm(d) + 1e-9))
+            if nn is None or nn in r[-6:]:
+                break
+            r.append(nn)
+        if self.ri > 6:                        # forget the road far behind
+            del r[:self.ri - 3]
+            self.ri = 3
+
+    def _track(self, p, h):
+        """The road segment the car is on, ALONG THE COMMITTED ROUTE when possible.
+        Returns (a, b, t, proj, half_width) oriented in the route's direction."""
+        r = self.route
+        best = None
+        for k in range(max(0, self.ri - 2), min(len(r) - 1, self.ri + 8)):
+            A, B = self.pos[r[k]], self.pos[r[k + 1]]
+            AB = B - A
+            t = float(np.clip((p - A) @ AB / (AB @ AB + 1e-9), 0, 1))
+            proj = A + AB * t
+            dist = float(np.linalg.norm(p - proj))
+            # road half-width blended smoothly along the segment (a sudden step would shift the
+            # lane target sideways); capped so huge junction-node radii can't inflate it
+            hw = float(np.clip(self.rad[r[k]] * (1 - t) + self.rad[r[k + 1]] * t, 1.5, 8.0))
+            if best is None or dist - hw < best[0]:
+                best = (dist - hw, k, t, proj, hw)
+        if best is not None and best[0] < 4.0:
+            _, k, t, proj, hw = best
+            self.ri = k
+            na, nb = r[k], r[k + 1]          # read before extending (it may trim the route's start)
+            self._extend_route()
+            return na, nb, t, proj, hw
+        # lost (start, reset, or really left the route): start a new route from the nearest road
+        a, b, t, proj, hw = self._nearest_edge(p)
+        seg = self.pos[b] - self.pos[a]
+        if seg @ h < 0:
+            a, b, t = b, a, 1 - t
+        self.route, self.ri = [a, b], 0
+        self._extend_route()
+        return a, b, t, proj, float(np.clip(hw, 1.5, 8.0))
+
     def _next_node(self, prev, cur, heading):
         """Straightest continuation at a junction (respecting one-way rules)."""
         best, best_dot = None, -2.0
@@ -131,7 +219,7 @@ class RoadNet:
             n = np.linalg.norm(d)
             if n < 1e-3:
                 continue
-            dot = float(d @ heading) / n
+            dot = float(d @ heading) / n - 1.2 * self.avoid.get((cur, nb), 0.0)
             if dot > best_dot:
                 best, best_dot = nb, dot
         return best
@@ -140,11 +228,9 @@ class RoadNet:
         p = np.asarray(pos[:2], dtype=float)
         h = np.asarray(heading[:2], dtype=float)
         h = h / (np.linalg.norm(h) + 1e-9)
-        a, b, t, proj, half_w = self._nearest_edge(p)
+        a, b, t, proj, half_w = self._track(p, h)
         seg = self.pos[b] - self.pos[a]
         seg = seg / (np.linalg.norm(seg) + 1e-9)
-        if seg @ h < 0:                       # travel direction follows the car
-            a, b, seg, t = b, a, -seg, 1 - t
         fwd, lim = self.links[a].get(b, (None, 0.0))
         one_way = fwd is not None
         against_one_way = one_way and fwd != (a, b)
@@ -196,10 +282,8 @@ class RoadNet:
         p = np.asarray(pos[:2], dtype=float)
         h = np.asarray(heading[:2], dtype=float); h /= (np.linalg.norm(h) + 1e-9)
         rc = np.array([h[1], -h[0]])
-        a, b, t, proj, half_w = self._nearest_edge(p)
+        a, b, t, proj, half_w = self._track(p, h)
         seg = self.pos[b] - self.pos[a]; seg /= (np.linalg.norm(seg) + 1e-9)
-        if seg @ h < 0:
-            a, b, seg = b, a, -seg
         one_way = self.links[a].get(b, (None, 0.0))[0] is not None
         out = {"left": [], "right": [], "centre": [], "one_way": one_way}
         for k in range(int(ahead / step) + 1):
@@ -219,7 +303,7 @@ class RoadNet:
                 return cur_pt + d_seg * remaining, d_seg
             remaining -= to_next
             cur_pt = self.pos[nxt].copy()
-            nn = self._next_node(prev, nxt, d_seg)
+            nn = self._follow(prev, nxt, d_seg)
             if nn is None:
                 return cur_pt, d_seg
             prev, nxt = nxt, nn
@@ -235,7 +319,7 @@ class RoadNet:
             travelled += step
             if travelled > dist:
                 break
-            nn = self._next_node(prev, nxt, d_prev)
+            nn = self._follow(prev, nxt, d_prev)
             if nn is None:
                 break
             d_new = self.pos[nn] - self.pos[nxt]

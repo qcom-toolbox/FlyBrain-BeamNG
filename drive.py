@@ -180,6 +180,7 @@ class FlyDriver:
         self.rates = {}
         self.P = dict(DRIVE_PARAMS)
         self.reverse = False
+        self.thr_s = 0.0
         self.bias_L = self.bias_R = 0.0
         self.mdn_hold = 0.0
         self.rev_time = 0.0
@@ -246,7 +247,14 @@ class FlyDriver:
             # backward walking drives the car backwards; turning the body left while reversing
             # means steering the wheels the other way
             return -self.steer_s, 0.0, max(back, 0.35)   # arcade gearbox: brake at standstill = reverse
-        throttle, brake = fwd, back
+        # throttle ramps up smoothly (a pedal, not a switch): jumping 0 -> full spins the wheels and
+        # traction control brakes them; it may drop quickly. Gentler when pulling away.
+        if fwd > self.thr_s:
+            self.thr_s += 0.15 * (fwd - self.thr_s)
+        else:
+            self.thr_s += 0.5 * (fwd - self.thr_s)
+        throttle = min(self.thr_s, 0.6 if speed < 4.0 else 1.0)
+        brake = back
         if brake > 0.15:
             throttle *= 0.2
         return self.steer_s, throttle, brake
@@ -431,6 +439,7 @@ class World:
         self.off_rate = 0.0
         self.prev_off = 0.0
         self.last_throttle = 0.0
+        self.cars_abs = []
         self.dt_wall = 0.05
 
     def _progress(self, pos, dt):
@@ -503,6 +512,7 @@ class World:
         headway, blocked = 99.0, False
         nearest = 99.0
         view_cars = []
+        self.cars_abs = [(c[0], c[1]) for c in w.get("cars", [])]
         right = np.array([h[1], -h[0]])
         for cx, cy, vx, vy in w.get("cars", []):
             rel = np.array([cx, cy]) - pos[:2]
@@ -511,8 +521,8 @@ class World:
                 view_cars.append((side, ahead))
             # approx. gap between car bodies (cars ~4.7 x 1.9 m)
             nearest = min(nearest, max(abs(ahead) - 4.7, abs(side) - 1.9, 0.0))
-            if max(abs(ahead) - 4.7, abs(side) - 1.9, 0.0) < 1.0:
-                blocked = True                                       # boxed in by a car right next to it
+            if max(abs(ahead) - 4.7, abs(side) - 1.9, 0.0) < 1.0 and self.last_throttle < 0.3:
+                blocked = True                    # boxed in by a car right next to it (and not pushing into it)
             if ahead < 0 or abs(side) > 3.5 + ahead * 0.15:
                 continue
             closing = speed - float(np.array([vx, vy]) @ h)
@@ -830,6 +840,7 @@ def main():
     last = time.time()
     step = 0
     da = 0.0
+    off_since = None
     try:
         while True:
             now = time.time()
@@ -881,7 +892,8 @@ def main():
                 print(f"  [reset] {why} -> car reset")
                 bng.ui.display_message(f"Fly: reset ({why})")
                 # put the car back ON THE ROAD (nearest road, right lane, facing along it)
-                rp, rq = roads.road_pose(s["pos"], car.state["dir"])
+                # ... and away from other cars, so it doesn't land back in the same jam
+                rp, rq = roads.clear_road_pose(s["pos"], car.state["dir"], world.cars_abs)
                 car.teleport(rp, rq, reset=True)
                 dop.total -= 5
                 world.stuck_t = world.off_t = world.push_t = 0
@@ -912,8 +924,15 @@ def main():
                 fly.save()
             if args.server and step % 100 == 50:
                 st = bng.control.queue_lua_command("return tostring(MPCoreNetwork.isMPSession())", response=True)
+                # BeamMP often reconnects by itself (e.g. after a launcher hiccup) - only give up
+                # if it is still out of the session after ~90 s
                 if st != "true":
-                    raise RuntimeError("disconnected from the BeamMP server")
+                    off_since = off_since or time.time()
+                    print(f"  [beammp] not in the server session ({time.time() - off_since:.0f}s) - waiting for BeamMP to rejoin")
+                    if time.time() - off_since > 90:
+                        raise RuntimeError("disconnected from the BeamMP server")
+                else:
+                    off_since = None
             step += 1
             if args.minutes and now - t_start > args.minutes * 60:
                 break
@@ -923,6 +942,11 @@ def main():
         fly.save()
         if viz is not None:
             viz.close()
+        for obj in (bng, car):                    # never hang on a dead connection while cleaning up
+            try:
+                obj.connection.skt.skt.settimeout(5)
+            except Exception:
+                pass
         try:
             car.control(steering=0, throttle=0, brake=1, parkingbrake=1)
             lim, en = (old_fps or "nil,nil").split(",")
