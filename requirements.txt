@@ -1,0 +1,7 @@
+beamngpy==1.35.1
+torch
+numpy
+pandas
+pyarrow
+scipy
+pygame

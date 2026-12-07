@@ -4,6 +4,20 @@ A simulation of the **whole adult *Drosophila* brain** (FlyWire connectome v783:
 ~15M connections, leaky integrate-and-fire model from Shiu et al. 2024) runs on the GPU and drives a
 car in BeamNG.drive. It learns from **dopamine**.
 
+## Setup
+
+You need Windows with BeamNG.drive (Steam), Python 3.10+ and an NVIDIA GPU (the brain also runs on CPU, but too slowly to drive). For multiplayer, also install the BeamMP launcher.
+
+```
+git clone https://github.com/qcom-toolbox/FlyBrain-BeamNG
+cd FlyBrain-BeamNG
+python -m venv .venv
+.venv\Scripts\activate
+pip install torch --index-url https://download.pytorch.org/whl/cu124
+pip install -r requirements.txt
+```
+Then download the fly brain data (~136 MB) with the commands in [Data download](#data-download).
+
 ## Run
 
 ```
@@ -109,7 +123,7 @@ bounded to 0.5×–2× the real connectome weight.
 - `screen.py`: finds which sensory neurons drive which motor neurons
 - `test_reflexes.py`: checks the innate reflexes offline
 
-Requires `beamngpy==1.35.1` (it must match the game's protocol version), CUDA PyTorch, pygame, scipy.
+Requirements are in `requirements.txt`. `beamngpy==1.35.1` must match the game's protocol version; install the CUDA build of PyTorch for GPU speed.
 
 ## Data download
 ```
@@ -117,3 +131,17 @@ curl -L -o data/Completeness_783.csv https://raw.githubusercontent.com/philshiu/
 curl -L -o data/Connectivity_783.parquet https://raw.githubusercontent.com/philshiu/Drosophila_brain_model/main/Connectivity_783.parquet
 curl -L -o data/annotations.tsv https://raw.githubusercontent.com/flyconnectome/flywire_annotations/main/supplemental_files/Supplemental_file1_neuron_annotations.tsv
 ```
+
+## Credits
+
+The brain data is not included in this repo. The commands above download it from its original sources, and it stays under those sources' terms. If you use it, please cite:
+
+- Dorkenwald et al. (2024). *Neuronal wiring diagram of an adult brain.* Nature.
+- Schlegel et al. (2024). *Whole-brain annotation and multi-connectome cell typing of Drosophila.* Nature. ([flywire_annotations](https://github.com/flyconnectome/flywire_annotations))
+- Shiu et al. (2024). *A Drosophila computational brain model reveals sensorimotor processing.* Nature. ([Drosophila_brain_model](https://github.com/philshiu/Drosophila_brain_model))
+
+BeamNG.drive is a game by BeamNG GmbH and BeamMP is a community multiplayer mod; neither is included or affiliated with this project. You need your own copy of the game.
+
+## License
+
+The code is under the [BSD 2-Clause License](LICENSE). The FlyWire data and BeamNG.drive are not covered by it.
